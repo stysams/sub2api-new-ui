@@ -78,8 +78,19 @@ func runSecurityAudit(c *gin.Context, reqLog *zap.Logger, coordinator *securitya
 			return nil
 		}
 	}
+	legacyInput := buildContentModerationInput(c, apiKey, subject, protocol, model, body)
+	if strings.TrimSpace(stage) == "subsequent_turn" {
+		legacyInput.AccountID = boundAccountIDFromGinContext(c)
+	}
+	deferredLegacy := deferAccountModerationIfNeeded(c, reqLog, legacy, legacyInput)
 	if coordinator == nil {
-		legacyDecision := runContentModeration(c, reqLog, legacy, apiKey, subject, protocol, model, body)
+		if deferredLegacy {
+			if cacheCompletion {
+				c.Set(securityAuditCompletedContextKey, true)
+			}
+			return &securityaudit.Decision{Kind: securityaudit.DecisionAllow, HTTPStatus: http.StatusOK, AllowNextStage: true}
+		}
+		legacyDecision := runContentModerationWithInput(c.Request.Context(), reqLog, legacy, legacyInput)
 		if legacyDecision == nil {
 			return nil
 		}
@@ -97,7 +108,8 @@ func runSecurityAudit(c *gin.Context, reqLog *zap.Logger, coordinator *securitya
 		}
 		return &decision
 	}
-	request := buildSecurityAuditRequest(c, apiKey, subject, protocol, model, body, stage)
+	request := buildSecurityAuditRequestFromLegacy(c, apiKey, legacyInput, body, stage)
+	request.SkipLegacy = deferredLegacy
 	if securityaudit.ShouldRecordPromptRequest(request) {
 		var responseReference securityaudit.Request
 		request, responseReference = coordinator.PreparePromptRecording(request)
@@ -254,15 +266,14 @@ func securityAuditWSTurn(c *gin.Context) (int, bool) {
 	return turnNo, ok
 }
 
-func buildSecurityAuditRequest(c *gin.Context, apiKey *service.APIKey, subject middleware2.AuthSubject, protocol, model string, body []byte, stage string) securityaudit.Request {
-	legacy := buildContentModerationInput(c, apiKey, subject, protocol, model, body)
+func buildSecurityAuditRequestFromLegacy(c *gin.Context, apiKey *service.APIKey, legacy service.ContentModerationCheckInput, body []byte, stage string) securityaudit.Request {
 	request := securityaudit.Request{
-		RequestID: legacy.RequestID, UserID: legacy.UserID, UserEmail: legacy.UserEmail,
+		RequestID: legacy.RequestID, AccountID: legacy.AccountID, UserID: legacy.UserID, UserEmail: legacy.UserEmail,
 		APIKeyID: legacy.APIKeyID, APIKeyName: legacy.APIKeyName, GroupID: cloneSecurityAuditGroupID(legacy.GroupID),
 		GroupName: legacy.GroupName, Provider: legacy.Provider, Endpoint: legacy.Endpoint,
 		Protocol: legacy.Protocol, Model: legacy.Model, Body: body, Stage: strings.TrimSpace(stage),
 	}
-	if c.Request != nil {
+	if c != nil && c.Request != nil {
 		request.Headers = c.Request.Header.Clone()
 		if request.Headers == nil {
 			request.Headers = make(http.Header)
@@ -272,13 +283,13 @@ func buildSecurityAuditRequest(c *gin.Context, apiKey *service.APIKey, subject m
 		}
 		// Gemini countTokens is a prompt-analysis call, not a model turn.
 		// It still goes through moderation but should not appear in prompt history.
-		if strings.EqualFold(strings.TrimSpace(protocol), service.ContentModerationProtocolGemini) &&
+		if strings.EqualFold(strings.TrimSpace(request.Protocol), service.ContentModerationProtocolGemini) &&
 			c.Request.URL != nil && strings.HasSuffix(strings.TrimSpace(c.Request.URL.Path), ":countTokens") {
 			request.ExcludePromptRecording()
 		}
-	}
-	if turnNo, ok := securityAuditWSTurn(c); ok {
-		request.TurnNo = turnNo
+		if turnNo, ok := securityAuditWSTurn(c); ok {
+			request.TurnNo = turnNo
+		}
 	}
 	if apiKey != nil && apiKey.User != nil {
 		request.Username = apiKey.User.Username
@@ -290,6 +301,14 @@ func buildSecurityAuditRequest(c *gin.Context, apiKey *service.APIKey, subject m
 		request.Stage = "http"
 	}
 	return request
+}
+
+func buildSecurityAuditRequest(c *gin.Context, apiKey *service.APIKey, subject middleware2.AuthSubject, protocol, model string, body []byte, stage string) securityaudit.Request {
+	legacy := buildContentModerationInput(c, apiKey, subject, protocol, model, body)
+	if strings.TrimSpace(stage) == "subsequent_turn" {
+		legacy.AccountID = boundAccountIDFromGinContext(c)
+	}
+	return buildSecurityAuditRequestFromLegacy(c, apiKey, legacy, body, stage)
 }
 
 func securityAuditStatus(decision *securityaudit.Decision) int {

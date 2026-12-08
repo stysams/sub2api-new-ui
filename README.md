@@ -20,12 +20,12 @@ English | [中文](README_CN.md) | [日本語](README_JA.md)
 
 ## 最新更新
 
-### 2026-12-01
+### 2026-12-08
 
-- 账号统计与用量趋势显示上游错误次数，运维请求错误详情显示请求者。代理列表显示出口 IP 和最近检查时间，账号编辑时可查看代理已关联的账号数量。
-- 管理端用量表格和导出支持用户名。渠道可按需向用户显示实际响应模型，便于核对请求模型与实际响应。
-- Codex 账号可声明支持图片输入的模型，OpenAI API 密钥账号可为 Chat Completions 启用推理内容返回。
-- 修复多种流式协议转换中的并行工具调用、截断状态和用量统计问题。Antigravity 账号配额耗尽后会立即切换账号。
+- 支持将多个平台的兼容账号组成统一账号池，并根据模型能力和协议路由请求；账号池故障时可切换其他可用账号。
+- Ollama Cloud 支持更多协议、用量计费和监控，管理员可在账号管理中配置对应连接与模型。
+- Codex OAuth 账号可启用上游 JSON 请求压缩，减少大型请求的传输量。
+- 改善 Gemini Responses 的 PDF、搜索和工具调用兼容性，并增强 OpenAI 流式错误恢复与重试处理。
 
 [查看完整发布记录](docs/releases/release-notes.md)
 
@@ -144,8 +144,8 @@ Please read the following carefully before using this project:
 </tr>
 
 <tr>
-<td width="180"><a href="https://www.axisnow.io/"><img src="assets/partners/logos/axisnow.jpg" alt="AxisNow" width="150"></a></td>
-<td>Thanks to AxisNow for sponsoring this project! <a href="https://www.axisnow.io/">AxisNow</a> protects and accelerates websites and APIs, delivering an optimal access experience across mainland China and globally, while extending acceleration and security capabilities to native/mobile apps through client SDKs — <strong>self-hosted private-deployment CDN</strong> | <strong>subscription-based DDoS-protected CDN</strong> | <strong>autonomous, flexibly composable CDN network</strong>.</td>
+<td width="180"><a href="https://www.axisnow.io/zh/docs/guide/sub2api"><img src="assets/partners/logos/axisnow.jpg" alt="AxisNow" width="150"></a></td>
+<td>Protect and accelerate your Sub2API with AxisNow<br>Optimized routes for users in mainland China, WAF and rate limiting to protect your API entry point, and support for self-hosted or subscription CDN edge nodes. <a href="https://www.axisnow.io/zh/docs/guide/sub2api">View the Sub2API integration guide →</a></td>
 </tr>
 
 <tr>
@@ -171,11 +171,6 @@ Please read the following carefully before using this project:
 <tr>
 <td width="180"><a href="https://t.me/AACC8888888"><img src="assets/partners/logos/ooko.ai.png" alt="ooko.ai" width="150"></a></td>
 <td>🔑 Buying AI accounts at top prices | Gemini · Claude · GPT | Main and alt accounts all welcome, any channel wanted | Pay-per-usage supported | Seeking first-hand resources from major providers, I'll bring the KEY.<br>WeChat: Liuyou-zawd | Telegram: <a href="https://t.me/AACC8888888">AACC8888888</a></td>
-</tr>
-
-<tr>
-<td width="180"><a href="https://niuproxy.com/?utm_source=sub2api&utm_medium=sub2api&ref=sub2api"><img src="assets/partners/logos/NiuProxy.jpg" alt="NiuProxy" width="150"></a></td>
-<td><a href="https://niuproxy.com/?utm_source=sub2api&utm_medium=sub2api&ref=sub2api">NiuProxy</a> provides affordable global proxy solutions for web scraping, AI agents, automation, and data collection. With residential proxies starting at $0.35/GB across 190+ countries and regions, NiuProxy offers flexible plans and HTTP(S)/SOCKS5 support.<br>🎁 Use code PAY2 for 10% OFF your recharge!</td>
 </tr>
 
 <tr>
