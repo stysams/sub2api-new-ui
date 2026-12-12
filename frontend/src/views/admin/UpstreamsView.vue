@@ -455,12 +455,15 @@
                     :key="resource.id"
                     class="rounded-xl border border-gray-100 p-3 transition-all hover:border-primary-200 hover:shadow-sm dark:border-dark-700 dark:hover:border-dark-500"
                   >
-                    <div class="flex items-start justify-between gap-3">
+                    <div class="flex flex-wrap items-start justify-between gap-2">
                       <div class="min-w-0">
                         <div class="flex flex-wrap items-center gap-2">
                           <Icon name="key" size="xs" class="shrink-0 text-gray-400" />
                           <span class="font-medium text-gray-800 dark:text-gray-200">
                             {{ resource.name }}
+                          </span>
+                          <span v-if="!resource.enabled" class="badge badge-gray">
+                            {{ t('admin.upstreams.keyDisabled') }}
                           </span>
                           <code class="rounded bg-gray-100 px-1.5 py-0.5 text-xs text-gray-500 dark:bg-dark-700">
                             {{ resource.key_masked }}
@@ -502,7 +505,8 @@
                       <div class="flex shrink-0 gap-1">
                         <button
                           type="button"
-                          class="flex h-8 w-8 items-center justify-center rounded-lg text-gray-400 transition-colors hover:bg-primary-50 hover:text-primary-600 dark:hover:bg-dark-700 dark:hover:text-primary-400"
+                          :class="resourceActionClass"
+                          :disabled="!resource.enabled"
                           :title="t('admin.upstreams.refreshModels')"
                           :aria-label="t('admin.upstreams.refreshModels')"
                           @click="refreshResourceModels(resource)"
@@ -511,7 +515,8 @@
                         </button>
                         <button
                           type="button"
-                          class="flex h-8 w-8 items-center justify-center rounded-lg text-gray-400 transition-colors hover:bg-primary-50 hover:text-primary-600 dark:hover:bg-dark-700 dark:hover:text-primary-400"
+                          :class="resourceActionClass"
+                          :disabled="!resource.enabled"
                           :title="t('admin.upstreams.chat')"
                           :aria-label="t('admin.upstreams.chat')"
                           @click="openChat(resource)"
@@ -520,12 +525,40 @@
                         </button>
                         <button
                           type="button"
-                          class="flex h-8 w-8 items-center justify-center rounded-lg text-gray-400 transition-colors hover:bg-primary-50 hover:text-primary-600 dark:hover:bg-dark-700 dark:hover:text-primary-400"
+                          :class="resourceActionClass"
+                          :disabled="!resource.enabled"
                           :title="t('admin.upstreams.sync')"
                           :aria-label="t('admin.upstreams.sync')"
                           @click="openSync(resource)"
                         >
                           <Icon name="upload" size="sm" />
+                        </button>
+                        <button
+                          type="button"
+                          :class="resourceActionClass"
+                          :title="t('admin.upstreams.renameKey')"
+                          :aria-label="t('admin.upstreams.renameKey')"
+                          @click="openResourceMaintenance(resource, 'rename')"
+                        >
+                          <Icon name="edit" size="sm" />
+                        </button>
+                        <button
+                          type="button"
+                          :class="resourceActionClass"
+                          :title="resourceStatusActionLabel(resource)"
+                          :aria-label="resourceStatusActionLabel(resource)"
+                          @click="openResourceMaintenance(resource, 'toggle')"
+                        >
+                          <Icon :name="resource.enabled ? 'ban' : 'checkCircle'" size="sm" />
+                        </button>
+                        <button
+                          type="button"
+                          :class="resourceActionClass"
+                          :title="t('admin.upstreams.deleteKey')"
+                          :aria-label="t('admin.upstreams.deleteKey')"
+                          @click="openResourceMaintenance(resource, 'delete')"
+                        >
+                          <Icon name="trash" size="sm" />
                         </button>
                       </div>
                     </div>
@@ -835,6 +868,71 @@
       </template>
     </BaseDialog>
 
+    <BaseDialog
+      :show="!!resourceMaintenance"
+      :title="maintenanceActionLabel"
+      width="narrow"
+      :show-close-button="!resourceSaving"
+      @close="closeResourceMaintenance"
+    >
+      <form
+        v-if="resourceMaintenance?.action === 'rename'"
+        id="upstream-key-maintenance"
+        class="space-y-4"
+        @submit.prevent="submitResourceMaintenance"
+      >
+        <div>
+          <label for="upstream-key-name" class="input-label">{{ t('admin.upstreams.keyName') }}</label>
+          <input
+            id="upstream-key-name"
+            v-model.trim="newResourceName"
+            type="text"
+            class="input"
+            required
+            :disabled="resourceSaving"
+          />
+        </div>
+        <p v-if="resourceHasSyncedAccounts" class="text-sm text-gray-500 dark:text-gray-400">
+          {{ t('admin.upstreams.renameKeyAccountsHint') }}
+        </p>
+      </form>
+      <div v-else class="space-y-3 text-sm text-gray-600 dark:text-gray-400">
+        <p>{{ maintenanceActionMessage }}</p>
+        <p v-if="resourceHasSyncedAccounts">{{ maintenanceAccountsHint }}</p>
+      </div>
+
+      <template #footer>
+        <div class="flex flex-wrap justify-end gap-2">
+          <button
+            type="button"
+            class="btn btn-secondary"
+            :disabled="resourceSaving"
+            @click="closeResourceMaintenance"
+          >
+            {{ t('admin.upstreams.cancel') }}
+          </button>
+          <button
+            v-if="resourceMaintenance?.action === 'rename'"
+            type="submit"
+            form="upstream-key-maintenance"
+            class="btn btn-primary"
+            :disabled="resourceSaving || !newResourceName || newResourceName === resourceMaintenance.resource.name"
+          >
+            {{ resourceSaving ? t('common.loading') : t('admin.upstreams.save') }}
+          </button>
+          <button
+            v-else
+            type="button"
+            :class="resourceMaintenance?.action === 'delete' ? 'btn btn-danger' : 'btn btn-primary'"
+            :disabled="resourceSaving"
+            @click="submitResourceMaintenance"
+          >
+            {{ resourceSaving ? t('common.loading') : maintenanceActionLabel }}
+          </button>
+        </div>
+      </template>
+    </BaseDialog>
+
     <!-- Sync Dialog -->
     <BaseDialog
       :show="showSyncDialog"
@@ -1078,6 +1176,39 @@ const groupOpen = ref(false)
 const groupTrigger = ref<HTMLElement | null>(null)
 const groupMenu = ref<HTMLElement | null>(null)
 const groupMenuStyle = ref<Record<string, string>>({})
+type ResourceMaintenanceAction = 'rename' | 'toggle' | 'delete'
+const resourceMaintenance = ref<{ resource: UpstreamResource; action: ResourceMaintenanceAction } | null>(null)
+const newResourceName = ref('')
+const resourceSaving = ref(false)
+const resourceActionClass = 'flex h-8 w-8 items-center justify-center rounded-lg text-gray-400 transition-colors enabled:hover:bg-primary-50 enabled:hover:text-primary-600 disabled:opacity-50 dark:enabled:hover:bg-dark-700 dark:enabled:hover:text-primary-400'
+const maintenanceActionLabel = computed(() => {
+  const maintenance = resourceMaintenance.value
+  if (!maintenance) return ''
+  if (maintenance.action === 'rename') return t('admin.upstreams.renameKey')
+  if (maintenance.action === 'delete') return t('admin.upstreams.deleteKey')
+  return resourceStatusActionLabel(maintenance.resource)
+})
+const maintenanceActionMessage = computed(() => {
+  const maintenance = resourceMaintenance.value
+  if (!maintenance) return ''
+  const values = { name: maintenance.resource.name }
+  if (maintenance.action === 'delete') return t('admin.upstreams.deleteKeyConfirm', values)
+  return maintenance.resource.enabled
+    ? t('admin.upstreams.disableKeyConfirm', values)
+    : t('admin.upstreams.enableKeyConfirm', values)
+})
+const maintenanceAccountsHint = computed(() => {
+  const maintenance = resourceMaintenance.value
+  if (!maintenance) return ''
+  if (maintenance.action === 'delete') return t('admin.upstreams.deleteKeyAccountsHint')
+  return maintenance.resource.enabled
+    ? t('admin.upstreams.disableKeyAccountsHint')
+    : t('admin.upstreams.enableKeyAccountsHint')
+})
+const resourceHasSyncedAccounts = computed(() => {
+  const resource = resourceMaintenance.value?.resource
+  return !!(resource?.synced_account_id || resource?.synced_accounts?.length)
+})
 
 // ── Sync Dialog State ───────────────────────────────────────
 
@@ -1602,6 +1733,58 @@ async function submitKey() {
     appStore.showError(errorMessage(error))
   } finally {
     saving.value = false
+  }
+}
+
+function resourceStatusActionLabel(resource: UpstreamResource) {
+  return resource.enabled ? t('admin.upstreams.disableKey') : t('admin.upstreams.enableKey')
+}
+
+function openResourceMaintenance(resource: UpstreamResource, action: ResourceMaintenanceAction) {
+  newResourceName.value = resource.name
+  resourceMaintenance.value = { action, resource }
+}
+
+function closeResourceMaintenance() {
+  if (!resourceSaving.value) resourceMaintenance.value = null
+}
+
+async function submitResourceMaintenance() {
+  const maintenance = resourceMaintenance.value
+  if (!maintenance || resourceSaving.value) return
+  const { action, resource } = maintenance
+  if (action === 'rename' && (!newResourceName.value || newResourceName.value === resource.name)) return
+
+  resourceSaving.value = true
+  try {
+    if (action === 'delete') {
+      await removeResource(resource)
+      appStore.showSuccess(t('admin.upstreams.keyDeleted'))
+    } else {
+      const input = action === 'rename' ? { name: newResourceName.value } : { enabled: !resource.enabled }
+      const updated = await adminAPI.upstreams.updateKey(resource.id, input)
+      const resources = resourcesByUpstream.value[resource.upstream_id]
+      if (resources) {
+        resourcesByUpstream.value[resource.upstream_id] = resources.map(item => item.id === updated.id ? updated : item)
+      }
+      appStore.showSuccess(t('admin.upstreams.keyUpdated'))
+    }
+    resourceMaintenance.value = null
+  } catch (error) {
+    appStore.showError(errorMessage(error))
+  } finally {
+    resourceSaving.value = false
+  }
+}
+
+async function removeResource(resource: UpstreamResource) {
+  await adminAPI.upstreams.deleteKey(resource.id)
+  const resources = resourcesByUpstream.value[resource.upstream_id]
+  if (resources) {
+    const remaining = resources.filter(item => item.id !== resource.id)
+    resourcesByUpstream.value[resource.upstream_id] = remaining
+    const upstream = upstreams.value.find(item => item.id === resource.upstream_id)
+    if (upstream) upstream.resource_count = remaining.length
   }
 }
 

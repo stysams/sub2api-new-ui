@@ -8,14 +8,42 @@ import (
 	"fmt"
 	"time"
 
+	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/lib/pq"
 )
 
-type upstreamRepository struct{ db *sql.DB }
+type upstreamRepository struct {
+	db     *sql.DB
+	client *dbent.Client
+}
 
-func NewUpstreamRepository(db *sql.DB) service.UpstreamRepository { return &upstreamRepository{db: db} }
+func NewUpstreamRepository(client *dbent.Client, db *sql.DB) service.UpstreamRepository {
+	return &upstreamRepository{db: db, client: client}
+}
+
+func (r *upstreamRepository) sql(ctx context.Context) sqlExecutor {
+	if tx := dbent.TxFromContext(ctx); tx != nil {
+		return tx.Client()
+	}
+	return r.db
+}
+
+func (r *upstreamRepository) withTransaction(ctx context.Context, run func(context.Context) error) error {
+	if dbent.TxFromContext(ctx) != nil {
+		return run(ctx)
+	}
+	tx, err := r.client.Tx(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := run(dbent.NewTxContext(ctx, tx)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
 func (r *upstreamRepository) List(ctx context.Context) ([]*service.Upstream, error) {
 	rows, err := r.db.QueryContext(ctx, upstreamSelect+" WHERE deleted_at IS NULL ORDER BY sort_code, id")
@@ -35,7 +63,7 @@ func (r *upstreamRepository) List(ctx context.Context) ([]*service.Upstream, err
 }
 
 func (r *upstreamRepository) GetByID(ctx context.Context, id int64) (*service.Upstream, error) {
-	item, err := scanUpstream(r.db.QueryRowContext(ctx, upstreamSelect+" WHERE id = $1 AND deleted_at IS NULL", id))
+	item, err := queryUpstreamRow(ctx, r.sql(ctx), scanUpstream, upstreamSelect+" WHERE id = $1 AND deleted_at IS NULL", id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, service.ErrUpstreamNotFound
 	}
@@ -48,14 +76,14 @@ func (r *upstreamRepository) GetByID(ctx context.Context, id int64) (*service.Up
 func (r *upstreamRepository) Create(ctx context.Context, u *service.Upstream) error {
 	return r.db.QueryRowContext(ctx, `INSERT INTO upstreams
 			(name, sort_code, kind, base_url, token_encrypted, refresh_token_encrypted, password_encrypted, token_expires_at, login_identifier, remote_user_id, balance_snapshot, group_snapshot, notes, enabled, created_by)
-			VALUES ($1,$2,$3,$4,$5,NULLIF($6,''),NULLIF($7,''),$8,NULLIF($9,''),NULLIF($10,''),$11,$12,NULLIF($13,''),$14,$15) RETURNING id, created_at, updated_at`,
+			VALUES ($1,$2,$3,$4,$5,NULLIF($6,''),$7,$8,NULLIF($9,''),NULLIF($10,''),$11,$12,NULLIF($13,''),$14,$15) RETURNING id, created_at, updated_at`,
 		u.Name, u.SortCode, u.Kind, u.BaseURL, u.TokenEncrypted, u.RefreshTokenEncrypted, u.PasswordEncrypted, u.TokenExpiresAt, u.LoginIdentifier,
 		u.RemoteUserID, jsonValue(u.BalanceSnapshot), jsonValue(u.GroupSnapshot), u.Notes, u.Enabled, u.CreatedBy).Scan(&u.ID, &u.CreatedAt, &u.UpdatedAt)
 }
 
 func (r *upstreamRepository) Update(ctx context.Context, u *service.Upstream) error {
-	result, err := r.db.ExecContext(ctx, `UPDATE upstreams SET name=$1, sort_code=$2, kind=$3, base_url=$4, token_encrypted=$5,
-			refresh_token_encrypted=NULLIF($6,''), password_encrypted=NULLIF($7,''), token_expires_at=$8, login_identifier=NULLIF($9,''), remote_user_id=NULLIF($10,''), notes=NULLIF($11,''), enabled=$12, updated_at=NOW()
+	result, err := r.sql(ctx).ExecContext(ctx, `UPDATE upstreams SET name=$1, sort_code=$2, kind=$3, base_url=$4, token_encrypted=$5,
+			refresh_token_encrypted=NULLIF($6,''), password_encrypted=$7, token_expires_at=$8, login_identifier=NULLIF($9,''), remote_user_id=NULLIF($10,''), notes=NULLIF($11,''), enabled=$12, updated_at=NOW()
 			WHERE id=$13 AND deleted_at IS NULL`, u.Name, u.SortCode, u.Kind, u.BaseURL, u.TokenEncrypted, u.RefreshTokenEncrypted, u.PasswordEncrypted, u.TokenExpiresAt, u.LoginIdentifier, u.RemoteUserID, u.Notes, u.Enabled, u.ID)
 	if err != nil {
 		return fmt.Errorf("update upstream: %w", err)
@@ -113,7 +141,48 @@ func (r *upstreamRepository) ListResources(ctx context.Context, upstreamID int64
 }
 
 func (r *upstreamRepository) GetResource(ctx context.Context, id int64) (*service.UpstreamResource, error) {
-	item, err := scanResource(r.db.QueryRowContext(ctx, resourceSelect+" WHERE id=$1 AND deleted_at IS NULL", id))
+	return r.getResource(ctx, id, false)
+}
+
+func (r *upstreamRepository) WithResourceTransaction(ctx context.Context, id int64, run func(context.Context, *service.UpstreamResource) error) error {
+	return r.withTransaction(ctx, func(txCtx context.Context) error {
+		resource, err := r.getResource(txCtx, id, true)
+		if err != nil {
+			return err
+		}
+		// The admin account update reads the current values before writing them back.
+		if err := r.lockResourceAccounts(txCtx, resource.SyncedAccounts); err != nil {
+			return err
+		}
+		return run(txCtx, resource)
+	})
+}
+
+func (r *upstreamRepository) lockResourceAccounts(ctx context.Context, accounts []service.UpstreamSyncedAccount) error {
+	if len(accounts) == 0 {
+		return nil
+	}
+	ids := make([]int64, 0, len(accounts))
+	for _, account := range accounts {
+		ids = append(ids, account.AccountID)
+	}
+	rows, err := r.sql(ctx).QueryContext(ctx, `SELECT id FROM accounts
+		WHERE id = ANY($1) AND deleted_at IS NULL ORDER BY id FOR UPDATE`, pq.Array(ids))
+	if err != nil {
+		return fmt.Errorf("lock synchronized accounts: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+	}
+	return rows.Err()
+}
+
+func (r *upstreamRepository) getResource(ctx context.Context, id int64, lock bool) (*service.UpstreamResource, error) {
+	query := resourceSelect + " WHERE id=$1 AND deleted_at IS NULL"
+	if lock {
+		query += " FOR UPDATE"
+	}
+	item, err := queryUpstreamRow(ctx, r.sql(ctx), scanResource, query, id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, service.ErrUpstreamResourceNotFound
 	}
@@ -136,8 +205,16 @@ func (r *upstreamRepository) loadResourceAccounts(ctx context.Context, resourceI
 	if len(resourceIDs) == 0 {
 		return result, nil
 	}
-	rows, err := r.db.QueryContext(ctx, `SELECT resource_id, platform, account_id, rate_multiplier, synced_at
-		FROM upstream_resource_accounts WHERE resource_id = ANY($1) ORDER BY platform`, pq.Array(resourceIDs))
+	rows, err := r.sql(ctx).QueryContext(ctx, `SELECT resource_id, platform, account_id, rate_multiplier, synced_at
+		FROM upstream_resource_accounts WHERE resource_id = ANY($1)
+		UNION ALL
+		SELECT r.id, a.platform, a.id, COALESCE(r.synced_rate_multiplier, 1), COALESCE(r.synced_at, r.updated_at)
+		FROM upstream_resources r JOIN accounts a ON a.id = r.synced_account_id AND a.deleted_at IS NULL
+		WHERE r.id = ANY($1) AND NOT EXISTS (
+			SELECT 1 FROM upstream_resource_accounts linked
+			WHERE (linked.resource_id = r.id AND linked.platform = a.platform) OR linked.account_id = a.id
+		)
+		ORDER BY platform`, pq.Array(resourceIDs))
 	if err != nil {
 		return nil, fmt.Errorf("load upstream resource accounts: %w", err)
 	}
@@ -156,12 +233,45 @@ func (r *upstreamRepository) loadResourceAccounts(ctx context.Context, resourceI
 func (r *upstreamRepository) CreateResource(ctx context.Context, item *service.UpstreamResource) error {
 	return r.db.QueryRowContext(ctx, `INSERT INTO upstream_resources (upstream_id, resource_type, remote_id, name, group_name, key_encrypted, models_snapshot, enabled)
 		VALUES ($1,$2,$3,$4,NULLIF($5,''),$6,$7,$8)
-		ON CONFLICT (upstream_id, resource_type, remote_id) DO UPDATE SET name=EXCLUDED.name, group_name=EXCLUDED.group_name, key_encrypted=EXCLUDED.key_encrypted, deleted_at=NULL, updated_at=NOW()
+		ON CONFLICT (upstream_id, resource_type, remote_id) DO UPDATE SET name=EXCLUDED.name, group_name=EXCLUDED.group_name, key_encrypted=EXCLUDED.key_encrypted, enabled=EXCLUDED.enabled, deleted_at=NULL, updated_at=NOW()
 		RETURNING id, created_at, updated_at`, item.UpstreamID, item.ResourceType, item.RemoteID, item.Name, item.GroupName, item.KeyEncrypted, jsonValue(item.ModelsSnapshot), item.Enabled).Scan(&item.ID, &item.CreatedAt, &item.UpdatedAt)
 }
 
+func (r *upstreamRepository) UpdateResource(ctx context.Context, id int64, name *string, enabled *bool) error {
+	result, err := r.sql(ctx).ExecContext(ctx, `UPDATE upstream_resources
+		SET name=COALESCE($2, name), enabled=COALESCE($3, enabled), updated_at=NOW()
+		WHERE id=$1 AND deleted_at IS NULL`, id, name, enabled)
+	return upstreamResourceWriteResult(result, err)
+}
+
+func (r *upstreamRepository) DeleteResource(ctx context.Context, id int64) error {
+	return r.withTransaction(ctx, func(txCtx context.Context) error {
+		exec := r.sql(txCtx)
+		result, err := exec.ExecContext(txCtx, `UPDATE upstream_resources
+			SET enabled=FALSE, deleted_at=NOW(), updated_at=NOW(),
+				synced_account_id=NULL, synced_rate_multiplier=NULL, synced_at=NULL
+			WHERE id=$1 AND deleted_at IS NULL`, id)
+		if err := upstreamResourceWriteResult(result, err); err != nil {
+			return err
+		}
+		_, err = exec.ExecContext(txCtx, "DELETE FROM upstream_resource_accounts WHERE resource_id=$1", id)
+		return err
+	})
+}
+
+func upstreamResourceWriteResult(result sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err == nil && count == 0 {
+		return service.ErrUpstreamResourceNotFound
+	}
+	return err
+}
+
 func (r *upstreamRepository) SaveGroups(ctx context.Context, id int64, snapshot domain.UpstreamGroupSnapshot, checkedAt time.Time) error {
-	_, err := r.db.ExecContext(ctx, `UPDATE upstreams SET group_snapshot=$1, last_checked_at=$2, last_error=NULL, updated_at=NOW() WHERE id=$3 AND deleted_at IS NULL`, jsonValue(snapshot), checkedAt, id)
+	_, err := r.sql(ctx).ExecContext(ctx, `UPDATE upstreams SET group_snapshot=$1, last_checked_at=$2, last_error=NULL, updated_at=NOW() WHERE id=$3 AND deleted_at IS NULL`, jsonValue(snapshot), checkedAt, id)
 	return err
 }
 
@@ -170,7 +280,7 @@ func (r *upstreamRepository) SaveBalance(ctx context.Context, id int64, snapshot
 	if probeErr != nil {
 		message = probeErr.Error()
 	}
-	_, err := r.db.ExecContext(ctx, `UPDATE upstreams SET balance_snapshot=$1, last_checked_at=$2, last_error=$3, updated_at=NOW() WHERE id=$4 AND deleted_at IS NULL`, jsonValue(snapshot), checkedAt, message, id)
+	_, err := r.sql(ctx).ExecContext(ctx, `UPDATE upstreams SET balance_snapshot=$1, last_checked_at=$2, last_error=$3, updated_at=NOW() WHERE id=$4 AND deleted_at IS NULL`, jsonValue(snapshot), checkedAt, message, id)
 	return err
 }
 
@@ -185,29 +295,22 @@ func (r *upstreamRepository) UpdateResourceKey(ctx context.Context, id int64, ke
 }
 
 func (r *upstreamRepository) MarkResourceSynced(ctx context.Context, resourceID int64, platform string, accountID int64, rate float64, syncedAt time.Time) error {
-	tx, err := r.db.BeginTx(ctx, nil)
-	if err != nil {
+	return r.withTransaction(ctx, func(txCtx context.Context) error {
+		exec := r.sql(txCtx)
+		updated, err := exec.ExecContext(txCtx, `UPDATE upstream_resources SET
+			synced_rate_multiplier=CASE WHEN synced_account_id IS NULL OR synced_account_id=$1 THEN $2 ELSE synced_rate_multiplier END,
+			synced_at=CASE WHEN synced_account_id IS NULL OR synced_account_id=$1 THEN $3 ELSE synced_at END,
+			synced_account_id=COALESCE(synced_account_id,$1), updated_at=NOW()
+			WHERE id=$4 AND deleted_at IS NULL`, accountID, rate, syncedAt, resourceID)
+		if err := upstreamResourceWriteResult(updated, err); err != nil {
+			return err
+		}
+		_, err = exec.ExecContext(txCtx, `INSERT INTO upstream_resource_accounts (resource_id, platform, account_id, rate_multiplier, synced_at)
+			VALUES ($1,$2,$3,$4,$5) ON CONFLICT (resource_id, platform) DO UPDATE SET
+			account_id=EXCLUDED.account_id, rate_multiplier=EXCLUDED.rate_multiplier, synced_at=EXCLUDED.synced_at`,
+			resourceID, platform, accountID, rate, syncedAt)
 		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `INSERT INTO upstream_resource_accounts (resource_id, platform, account_id, rate_multiplier, synced_at)
-		VALUES ($1,$2,$3,$4,$5) ON CONFLICT (resource_id, platform) DO UPDATE SET
-		account_id=EXCLUDED.account_id, rate_multiplier=EXCLUDED.rate_multiplier, synced_at=EXCLUDED.synced_at`,
-		resourceID, platform, accountID, rate, syncedAt); err != nil {
-		return err
-	}
-	updated, err := tx.ExecContext(ctx, `UPDATE upstream_resources SET
-		synced_rate_multiplier=CASE WHEN synced_account_id IS NULL OR synced_account_id=$1 THEN $2 ELSE synced_rate_multiplier END,
-		synced_at=CASE WHEN synced_account_id IS NULL OR synced_account_id=$1 THEN $3 ELSE synced_at END,
-		synced_account_id=COALESCE(synced_account_id,$1), updated_at=NOW()
-		WHERE id=$4 AND deleted_at IS NULL`, accountID, rate, syncedAt, resourceID)
-	if err != nil {
-		return err
-	}
-	if count, _ := updated.RowsAffected(); count == 0 {
-		return service.ErrUpstreamResourceNotFound
-	}
-	return tx.Commit()
+	})
 }
 
 func (r *upstreamRepository) ListPaginated(ctx context.Context, page, pageSize int, search string) ([]*service.Upstream, int64, error) {
@@ -274,6 +377,21 @@ const upstreamListSelect = `SELECT id,name,sort_code,kind,base_url,token_encrypt
 const resourceSelect = `SELECT id,upstream_id,resource_type,remote_id,COALESCE(name,''),COALESCE(group_name,''),key_encrypted,models_snapshot,models_fetched_at,synced_account_id,synced_rate_multiplier,synced_at,enabled,created_at,updated_at FROM upstream_resources`
 
 type scanner interface{ Scan(...any) error }
+
+func queryUpstreamRow[T any](ctx context.Context, exec sqlExecutor, scan func(scanner) (*T, error), query string, args ...any) (*T, error) {
+	rows, err := exec.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return nil, sql.ErrNoRows
+	}
+	return scan(rows)
+}
 
 func scanUpstream(s scanner) (*service.Upstream, error) {
 	var item service.Upstream

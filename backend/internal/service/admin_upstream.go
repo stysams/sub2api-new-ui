@@ -23,7 +23,8 @@ import (
 
 var (
 	ErrUpstreamNotFound         = errors.New("upstream not found")
-	ErrUpstreamResourceNotFound = errors.New("upstream resource not found")
+	ErrUpstreamResourceNotFound = infraerrors.NotFound("UPSTREAM_RESOURCE_NOT_FOUND", "upstream resource not found")
+	ErrUpstreamResourceDisabled = infraerrors.Conflict("UPSTREAM_RESOURCE_DISABLED", "upstream key is disabled")
 )
 
 type adminUpstreamService struct {
@@ -455,6 +456,9 @@ func (s *adminUpstreamService) FetchModels(ctx context.Context, resourceID int64
 	if err != nil {
 		return nil, err
 	}
+	if !resource.Enabled {
+		return nil, ErrUpstreamResourceDisabled
+	}
 	if !refresh && len(resource.ModelsSnapshot) > 0 {
 		return resource.ModelsSnapshot, nil
 	}
@@ -511,6 +515,9 @@ func (s *adminUpstreamService) ChatCompletion(ctx context.Context, resourceID in
 	if err != nil {
 		return nil, err
 	}
+	if !resource.Enabled {
+		return nil, ErrUpstreamResourceDisabled
+	}
 	u, err := s.repo.GetByID(ctx, resource.UpstreamID)
 	if err != nil {
 		return nil, err
@@ -557,94 +564,104 @@ func (s *adminUpstreamService) SyncToAccount(ctx context.Context, resourceID int
 		}
 		groupsByPlatform[group.Platform] = append(groupsByPlatform[group.Platform], groupID)
 	}
-	resource, err := s.repo.GetResource(ctx, resourceID)
-	if err != nil {
-		return nil, err
-	}
-	u, err := s.repo.GetByID(ctx, resource.UpstreamID)
-	if err != nil {
-		return nil, err
-	}
 	result := &UpstreamSyncResult{Items: []UpstreamSyncItem{}}
-	linked := make(map[string]UpstreamSyncedAccount, len(resource.SyncedAccounts))
-	for _, account := range resource.SyncedAccounts {
-		linked[account.Platform] = account
-	}
 	platforms := make([]string, 0, len(groupsByPlatform))
 	for platform := range groupsByPlatform {
 		platforms = append(platforms, platform)
 	}
 	sort.Strings(platforms)
-	var secret string
-	var rate float64
 	for _, platform := range platforms {
-		if _, exists := linked[platform]; !exists {
-			secret, err = s.encryptor.Decrypt(resource.KeyEncrypted)
-			if err != nil {
+		item := UpstreamSyncItem{ResourceID: resourceID, Platform: platform}
+		err := s.repo.WithResourceTransaction(ctx, resourceID, func(ctx context.Context, resource *UpstreamResource) error {
+			if !resource.Enabled {
+				return ErrUpstreamResourceDisabled
+			}
+			return s.syncUpstreamPlatform(ctx, resource, groupsByPlatform[platform], &item)
+		})
+		if err != nil {
+			if len(result.Items) == 0 && (errors.Is(err, ErrUpstreamResourceNotFound) || errors.Is(err, ErrUpstreamResourceDisabled)) {
 				return nil, err
 			}
-			rate, _, err = s.resolveRate(ctx, u, resource.GroupName)
-			if err != nil {
-				return nil, err
+			if item.Status == "created" {
+				item.AccountID = 0
 			}
-			break
+			item.Status = "failed"
+			item.Message = err.Error()
 		}
-	}
-	for _, platform := range platforms {
-		if existing, ok := linked[platform]; ok {
-			account, getErr := s.admin.GetAccount(ctx, existing.AccountID)
-			if getErr != nil || account == nil || account.Platform != platform {
-				message := "linked account has a different platform"
-				if getErr != nil {
-					message = getErr.Error()
-				}
-				result.Failed++
-				result.Items = append(result.Items, UpstreamSyncItem{ResourceID: resourceID, Platform: platform, Status: "failed", AccountID: existing.AccountID, Message: message})
-				continue
-			}
-			// Account groups and other local settings remain under account management.
-			desired := modelWhitelistMapping(resource.ModelsSnapshot)
-			if len(desired) == 0 || modelMappingsEqual(accountModelMapping(account), desired) {
-				result.Skipped++
-				result.Items = append(result.Items, UpstreamSyncItem{ResourceID: resourceID, Platform: platform, Status: "skipped", AccountID: account.ID, Message: "model whitelist unchanged"})
-				continue
-			}
-			updatedCredentials := cloneStringAnyMap(account.Credentials)
-			updatedCredentials["model_mapping"] = desired
-			if _, err := s.admin.UpdateAccount(ctx, account.ID, &UpdateAccountInput{Credentials: updatedCredentials}); err != nil {
-				result.Failed++
-				result.Items = append(result.Items, UpstreamSyncItem{ResourceID: resourceID, Platform: platform, Status: "failed", AccountID: account.ID, Message: err.Error()})
-				continue
-			}
-			if err := s.repo.MarkResourceSynced(ctx, resourceID, platform, account.ID, existing.RateMultiplier, time.Now().UTC()); err != nil {
-				result.Failed++
-				result.Items = append(result.Items, UpstreamSyncItem{ResourceID: resourceID, Platform: platform, Status: "failed", AccountID: account.ID, Message: err.Error()})
-				continue
-			}
+		switch item.Status {
+		case "created":
+			result.Created++
+		case "updated":
 			result.Updated++
-			result.Items = append(result.Items, UpstreamSyncItem{ResourceID: resourceID, Platform: platform, Status: "updated", AccountID: account.ID})
-			continue
-		}
-		credentials := map[string]any{"api_key": secret, "base_url": u.BaseURL, "pool_mode": true}
-		if modelMapping := modelWhitelistMapping(resource.ModelsSnapshot); len(modelMapping) > 0 {
-			credentials["model_mapping"] = modelMapping
-		}
-		extra := map[string]any{"upstream_sync": map[string]any{"upstream_id": u.ID, "resource_id": resource.ID, "remote_id": resource.RemoteID, "group_name": resource.GroupName, "platform": platform}}
-		account, createErr := s.admin.CreateAccount(ctx, &CreateAccountInput{Name: upstreamSyncAccountName(u.Name, resource.Name), Platform: platform, Type: AccountTypeAPIKey, Credentials: credentials, Extra: extra, Concurrency: 5, Priority: 1, RateMultiplier: &rate, GroupIDs: groupsByPlatform[platform], SkipDefaultGroupBind: true})
-		if createErr != nil {
+		case "skipped":
+			result.Skipped++
+		case "failed":
 			result.Failed++
-			result.Items = append(result.Items, UpstreamSyncItem{ResourceID: resourceID, Platform: platform, Status: "failed", Message: createErr.Error()})
-			continue
 		}
-		if err := s.repo.MarkResourceSynced(ctx, resourceID, platform, account.ID, rate, time.Now().UTC()); err != nil {
-			result.Failed++
-			result.Items = append(result.Items, UpstreamSyncItem{ResourceID: resourceID, Platform: platform, Status: "failed", AccountID: account.ID, Message: err.Error()})
-			continue
-		}
-		result.Created++
-		result.Items = append(result.Items, UpstreamSyncItem{ResourceID: resourceID, Platform: platform, Status: "created", AccountID: account.ID})
+		result.Items = append(result.Items, item)
 	}
 	return result, nil
+}
+
+func (s *adminUpstreamService) syncUpstreamPlatform(ctx context.Context, resource *UpstreamResource, groupIDs []int64, item *UpstreamSyncItem) error {
+	for _, existing := range resource.SyncedAccounts {
+		if existing.Platform != item.Platform {
+			continue
+		}
+		item.AccountID = existing.AccountID
+		account, err := s.admin.GetAccount(ctx, existing.AccountID)
+		if err != nil {
+			return err
+		}
+		if account == nil || account.Platform != item.Platform {
+			return errors.New("linked account has a different platform")
+		}
+		desired := modelWhitelistMapping(resource.ModelsSnapshot)
+		if len(desired) == 0 || modelMappingsEqual(accountModelMapping(account), desired) {
+			item.Status = "skipped"
+			item.Message = "model whitelist unchanged"
+			return nil
+		}
+		credentials := cloneStringAnyMap(account.Credentials)
+		credentials["model_mapping"] = desired
+		if _, err := s.admin.UpdateAccount(ctx, account.ID, &UpdateAccountInput{Credentials: credentials}); err != nil {
+			return err
+		}
+		item.Status = "updated"
+		return s.repo.MarkResourceSynced(ctx, resource.ID, item.Platform, account.ID, existing.RateMultiplier, time.Now().UTC())
+	}
+
+	upstream, err := s.repo.GetByID(ctx, resource.UpstreamID)
+	if err != nil {
+		return err
+	}
+	secret, err := s.encryptor.Decrypt(resource.KeyEncrypted)
+	if err != nil {
+		return err
+	}
+	rate, _, err := s.resolveRate(ctx, upstream, resource.GroupName)
+	if err != nil {
+		return err
+	}
+	credentials := map[string]any{"api_key": secret, "base_url": upstream.BaseURL, "pool_mode": true}
+	if desired := modelWhitelistMapping(resource.ModelsSnapshot); len(desired) > 0 {
+		credentials["model_mapping"] = desired
+	}
+	extra := map[string]any{"upstream_sync": map[string]any{
+		"upstream_id": upstream.ID, "resource_id": resource.ID, "remote_id": resource.RemoteID,
+		"group_name": resource.GroupName, "platform": item.Platform,
+	}}
+	account, err := s.admin.CreateAccount(ctx, &CreateAccountInput{
+		Name: upstreamSyncAccountName(upstream.Name, resource.Name), Platform: item.Platform,
+		Type: AccountTypeAPIKey, Credentials: credentials, Extra: extra, Concurrency: 5,
+		Priority: 1, RateMultiplier: &rate, GroupIDs: groupIDs, SkipDefaultGroupBind: true,
+	})
+	if err != nil {
+		return err
+	}
+	item.AccountID = account.ID
+	item.Status = "created"
+	return s.repo.MarkResourceSynced(ctx, resource.ID, item.Platform, account.ID, rate, time.Now().UTC())
 }
 
 func isUpstreamSyncPlatform(platform string) bool {

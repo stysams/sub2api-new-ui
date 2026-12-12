@@ -160,6 +160,8 @@ func registerUpstreamRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		upstreams.GET("/:id/groups", h.Admin.Upstream.FetchGroups)
 		upstreams.GET("/:id/resources", h.Admin.Upstream.ListResources)
 		upstreams.POST("/:id/keys", h.Admin.Upstream.CreateKey)
+		upstreams.PUT("/resources/:rid", h.Admin.Upstream.UpdateKey)
+		upstreams.DELETE("/resources/:rid", h.Admin.Upstream.DeleteKey)
 		upstreams.POST("/resources/:rid/models/refresh", h.Admin.Upstream.RefreshModels)
 		upstreams.POST("/resources/:rid/chat/completions", h.Admin.Upstream.ChatCompletion)
 		upstreams.POST("/resources/:rid/sync", h.Admin.Upstream.SyncToAccount)

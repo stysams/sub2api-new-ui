@@ -5,12 +5,14 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import UpstreamsView from '@/views/admin/UpstreamsView.vue'
 import type { AdminGroup, Upstream, UpstreamResource } from '@/types'
 
-const { listPaginated, listResources, listUpstreamGroups, getAllGroups, syncToAccount } = vi.hoisted(() => ({
+const { listPaginated, listResources, listUpstreamGroups, getAllGroups, syncToAccount, updateKey, deleteKey } = vi.hoisted(() => ({
   listPaginated: vi.fn(),
   listResources: vi.fn(),
   listUpstreamGroups: vi.fn(),
   getAllGroups: vi.fn(),
-  syncToAccount: vi.fn()
+  syncToAccount: vi.fn(),
+  updateKey: vi.fn(),
+  deleteKey: vi.fn()
 }))
 
 vi.mock('@/api', () => ({
@@ -20,7 +22,9 @@ vi.mock('@/api', () => ({
       resources: listResources,
       groups: listUpstreamGroups,
       getBalanceNotifySettings: vi.fn().mockResolvedValue({ enabled: false, threshold: 0, emails: [] }),
-      syncToAccount
+      syncToAccount,
+      updateKey,
+      deleteKey
     },
     groups: { getAll: getAllGroups }
   }
@@ -68,7 +72,24 @@ function group(id: number, name: string, platform: AdminGroup['platform'], requi
   return { id, name, platform, require_oauth_only: requireOAuthOnly, status: 'active' } as AdminGroup
 }
 
-describe('UpstreamsView platform group sync', () => {
+async function mountExpandedUpstream() {
+  const wrapper = mount(UpstreamsView, {
+    global: {
+      stubs: {
+        AppLayout: AppLayoutStub,
+        BaseDialog: BaseDialogStub,
+        ConfirmDialog: true,
+        Icon: true
+      }
+    }
+  })
+  await flushPromises()
+  await wrapper.get('button[aria-label="admin.upstreams.expand Relay"]').trigger('click')
+  await flushPromises()
+  return wrapper
+}
+
+describe('UpstreamsView', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     listPaginated.mockResolvedValue({ items: [upstream], total: 1, pages: 1 })
@@ -85,19 +106,7 @@ describe('UpstreamsView platform group sync', () => {
   })
 
   it('groups eligible checkboxes by platform and submits selections across platforms', async () => {
-    const wrapper = mount(UpstreamsView, {
-      global: {
-        stubs: {
-          AppLayout: AppLayoutStub,
-          BaseDialog: BaseDialogStub,
-          ConfirmDialog: true,
-          Icon: true
-        }
-      }
-    })
-    await flushPromises()
-    await wrapper.get('button[aria-label="admin.upstreams.expand Relay"]').trigger('click')
-    await flushPromises()
+    const wrapper = await mountExpandedUpstream()
     await wrapper.get('button[aria-label="admin.upstreams.sync"]').trigger('click')
     await flushPromises()
 
@@ -110,6 +119,59 @@ describe('UpstreamsView platform group sync', () => {
     await flushPromises()
 
     expect(syncToAccount).toHaveBeenCalledWith(7, [1, 2])
+    wrapper.unmount()
+  })
+
+  it('sends rename and status changes separately and disables key usage when paused', async () => {
+    const renamed = { ...resource, name: 'Renamed key', synced_account_id: 19 }
+    const disabled = { ...renamed, enabled: false }
+    listResources.mockResolvedValue([{ ...resource, synced_account_id: 19 }])
+    updateKey.mockResolvedValueOnce(renamed).mockResolvedValueOnce(disabled).mockResolvedValueOnce(renamed)
+    const wrapper = await mountExpandedUpstream()
+
+    await wrapper.get('button[aria-label="admin.upstreams.renameKey"]').trigger('click')
+    const dialog = wrapper.get('[role="dialog"]')
+    expect(dialog.text()).toContain('admin.upstreams.renameKeyAccountsHint')
+    await dialog.get('input').setValue('  Renamed key  ')
+    await dialog.get('form').trigger('submit')
+    await flushPromises()
+    expect(updateKey).toHaveBeenNthCalledWith(1, 7, { name: 'Renamed key' })
+    expect(wrapper.text()).toContain('Renamed key')
+
+    await wrapper.get('button[aria-label="admin.upstreams.disableKey"]').trigger('click')
+    await wrapper.get('[role="dialog"] button.btn-primary').trigger('click')
+    await flushPromises()
+    expect(updateKey).toHaveBeenNthCalledWith(2, 7, { enabled: false })
+    expect(wrapper.text()).toContain('admin.upstreams.keyDisabled')
+    for (const action of ['sync', 'chat', 'refreshModels']) {
+      expect(wrapper.get<HTMLButtonElement>(`button[aria-label="admin.upstreams.${action}"]`).element.disabled).toBe(true)
+    }
+
+    await wrapper.get('button[aria-label="admin.upstreams.enableKey"]').trigger('click')
+    await wrapper.get('[role="dialog"] button.btn-primary').trigger('click')
+    await flushPromises()
+    expect(updateKey).toHaveBeenNthCalledWith(3, 7, { enabled: true })
+    expect(wrapper.text()).not.toContain('admin.upstreams.keyDisabled')
+    wrapper.unmount()
+  })
+
+  it('confirms deletion with the impact on synced accounts before removing the key', async () => {
+    listResources.mockResolvedValue([{ ...resource, synced_account_id: 19 }])
+    deleteKey.mockResolvedValue(undefined)
+    const wrapper = await mountExpandedUpstream()
+    const deleteButton = 'button[aria-label="admin.upstreams.deleteKey"]'
+
+    await wrapper.get(deleteButton).trigger('click')
+    expect(wrapper.get('[role="dialog"]').text()).toContain('admin.upstreams.deleteKeyAccountsHint')
+    await wrapper.get('[role="dialog"] button.btn-secondary').trigger('click')
+    expect(deleteKey).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('Relay key')
+
+    await wrapper.get(deleteButton).trigger('click')
+    await wrapper.get('[role="dialog"] button.btn-danger').trigger('click')
+    await flushPromises()
+    expect(deleteKey).toHaveBeenCalledWith(7)
+    expect(wrapper.text()).toContain('admin.upstreams.noResources')
     wrapper.unmount()
   })
 })

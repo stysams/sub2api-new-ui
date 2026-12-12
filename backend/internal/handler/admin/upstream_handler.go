@@ -184,6 +184,36 @@ func (h *UpstreamHandler) CreateKey(c *gin.Context) {
 	})
 }
 
+func (h *UpstreamHandler) UpdateKey(c *gin.Context) {
+	id, ok := parseUpstreamIDParam(c, "rid")
+	if !ok {
+		return
+	}
+	var input service.UpdateUpstreamKeyInput
+	if err := c.ShouldBindJSON(&input); err != nil {
+		response.BadRequest(c, "invalid request: "+err.Error())
+		return
+	}
+	result, err := h.upstreamService.UpdateKey(c.Request.Context(), id, input)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, result)
+}
+
+func (h *UpstreamHandler) DeleteKey(c *gin.Context) {
+	id, ok := parseUpstreamIDParam(c, "rid")
+	if !ok {
+		return
+	}
+	if err := h.upstreamService.DeleteKey(c.Request.Context(), id); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, nil)
+}
+
 func (h *UpstreamHandler) RefreshModels(c *gin.Context) {
 	id, ok := parseUpstreamIDParam(c, "rid")
 	if !ok {

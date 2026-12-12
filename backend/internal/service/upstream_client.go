@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,6 +18,11 @@ import (
 )
 
 const upstreamResponseLimit = 2 << 20
+
+const (
+	newAPIKeyEnabled  = 1
+	newAPIKeyDisabled = 2
+)
 
 // UpstreamAccess is the short-lived, decrypted credential used only by the protocol layer.
 type UpstreamAccess struct {
@@ -43,6 +49,9 @@ type UpstreamClient interface {
 	FetchGroups(context.Context, *UpstreamAccess) ([]domain.UpstreamGroupItem, error)
 	FetchAccountUsage(context.Context, *UpstreamAccess) (*domain.UpstreamBalanceSnapshot, error)
 	CreateKey(context.Context, *UpstreamAccess, string, string) (*UpstreamCreatedKey, error)
+	RenameKey(context.Context, *UpstreamAccess, string, string) error
+	SetKeyEnabled(context.Context, *UpstreamAccess, string, bool) error
+	DeleteKey(context.Context, *UpstreamAccess, string) error
 	FetchKeySecret(context.Context, *UpstreamAccess, string) (string, error)
 	FetchModels(context.Context, *UpstreamAccess, string) ([]string, error)
 	ChatCompletion(context.Context, *UpstreamAccess, string, map[string]any) (*http.Response, error)
@@ -369,6 +378,124 @@ func (c *upstreamClient) CreateKey(ctx context.Context, access *UpstreamAccess, 
 		return nil, err
 	}
 	return &UpstreamCreatedKey{RemoteID: stringify(created.Data.ID), Name: created.Data.Name, Secret: created.Data.Key}, nil
+}
+
+func (c *upstreamClient) RenameKey(ctx context.Context, access *UpstreamAccess, remoteID, name string) error {
+	id, err := parseUpstreamKeyID(remoteID)
+	if err != nil {
+		return err
+	}
+	path := c.keyPath(id)
+	if c.kind == domain.UpstreamKindSub2API {
+		_, err := c.requestKeyJSON(ctx, access, http.MethodPut, path, map[string]string{"name": name})
+		return err
+	}
+
+	data, err := c.requestKeyJSON(ctx, access, http.MethodGet, path, nil)
+	if err != nil {
+		return err
+	}
+	var current map[string]json.RawMessage
+	if err := json.Unmarshal(data, &current); err != nil {
+		return fmt.Errorf("decode upstream token settings: %w", err)
+	}
+	var currentID int64
+	if err := json.Unmarshal(current["id"], &currentID); err != nil || currentID != id {
+		return fmt.Errorf("upstream token settings did not match the requested ID")
+	}
+	// New API replaces editable settings on a regular PUT. Carry them forward
+	// from GET, keeping exact quota numbers and omitting the token secret.
+	body := map[string]any{"id": id, "name": name}
+	for _, field := range []string{
+		"expired_time", "remain_quota", "unlimited_quota", "model_limits_enabled",
+		"model_limits", "allow_ips", "group",
+	} {
+		value, ok := current[field]
+		if !ok {
+			return fmt.Errorf("upstream token settings did not include %s", field)
+		}
+		body[field] = value
+	}
+	if value, ok := current["cross_group_retry"]; ok {
+		body["cross_group_retry"] = value
+	}
+	// New API keeps auto_groups and allow_user_quota_query when they are omitted.
+	_, err = c.requestKeyJSON(ctx, access, http.MethodPut, "/api/token/", body)
+	return err
+}
+
+func (c *upstreamClient) SetKeyEnabled(ctx context.Context, access *UpstreamAccess, remoteID string, enabled bool) error {
+	id, err := parseUpstreamKeyID(remoteID)
+	if err != nil {
+		return err
+	}
+	if c.kind == domain.UpstreamKindSub2API {
+		status := "inactive"
+		if enabled {
+			status = StatusActive
+		}
+		_, err := c.requestKeyJSON(ctx, access, http.MethodPut, c.keyPath(id), map[string]string{"status": status})
+		return err
+	}
+
+	status := newAPIKeyDisabled
+	if enabled {
+		status = newAPIKeyEnabled
+	}
+	_, err = c.requestKeyJSON(ctx, access, http.MethodPut, "/api/token/?status_only=true", map[string]any{"id": id, "status": status})
+	return err
+}
+
+func (c *upstreamClient) DeleteKey(ctx context.Context, access *UpstreamAccess, remoteID string) error {
+	id, err := parseUpstreamKeyID(remoteID)
+	if err != nil {
+		return err
+	}
+	_, err = c.requestKeyJSON(ctx, access, http.MethodDelete, c.keyPath(id), nil)
+	var httpErr *upstreamHTTPError
+	if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusNotFound {
+		return nil
+	}
+	return err
+}
+
+func parseUpstreamKeyID(remoteID string) (int64, error) {
+	id, err := strconv.ParseInt(remoteID, 10, 64)
+	if err != nil || id <= 0 {
+		return 0, fmt.Errorf("invalid upstream key ID")
+	}
+	return id, nil
+}
+
+func (c *upstreamClient) keyPath(id int64) string {
+	if c.kind == domain.UpstreamKindNewAPI {
+		return "/api/token/" + strconv.FormatInt(id, 10)
+	}
+	return "/api/v1/keys/" + strconv.FormatInt(id, 10)
+}
+
+func (c *upstreamClient) requestKeyJSON(ctx context.Context, access *UpstreamAccess, method, path string, body any) (json.RawMessage, error) {
+	var response struct {
+		Success *bool           `json:"success"`
+		Code    *int            `json:"code"`
+		Message string          `json:"message"`
+		Data    json.RawMessage `json:"data"`
+	}
+	if err := c.requestJSON(ctx, method, access, path, access.AccessToken, body, &response); err != nil {
+		return nil, err
+	}
+	if c.kind == domain.UpstreamKindNewAPI {
+		if response.Success != nil && *response.Success {
+			return response.Data, nil
+		}
+		// New API forwards GORM's missing-record error with HTTP 200.
+		if response.Success != nil && response.Message == "record not found" {
+			return nil, &upstreamHTTPError{StatusCode: http.StatusNotFound, Body: response.Message}
+		}
+	} else if response.Code != nil && *response.Code == 0 {
+		return response.Data, nil
+	}
+	return nil, fmt.Errorf("upstream key operation failed: %s", response.Message)
 }
 
 func (c *upstreamClient) FetchKeySecret(ctx context.Context, access *UpstreamAccess, remoteID string) (string, error) {

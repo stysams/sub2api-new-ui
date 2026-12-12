@@ -98,6 +98,15 @@ export async function createKey(id: number, input: { group: string; name: string
   return data
 }
 
+export async function updateKey(resourceId: number, input: { name?: string; enabled?: boolean }): Promise<UpstreamResource> {
+  const { data } = await apiClient.put<UpstreamResource>(`/admin/upstreams/resources/${resourceId}`, input)
+  return data
+}
+
+export async function deleteKey(resourceId: number): Promise<void> {
+  await apiClient.delete(`/admin/upstreams/resources/${resourceId}`)
+}
+
 export async function refreshModels(resourceId: number): Promise<string[]> {
   const { data } = await apiClient.post<string[]>(`/admin/upstreams/resources/${resourceId}/models/refresh`)
   return data
@@ -125,6 +134,8 @@ export default {
   groups,
   resources,
   createKey,
+  updateKey,
+  deleteKey,
   refreshModels,
   syncToAccount
 }

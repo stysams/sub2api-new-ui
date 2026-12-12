@@ -121,6 +121,110 @@ func TestNewAPIClientUsesUserHeaderAndConvertsQuota(t *testing.T) {
 	require.Equal(t, "USD", usage.Currency)
 }
 
+func TestNewAPIClientMaintainsKey(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "Bearer access-token", r.Header.Get("Authorization"))
+		require.Equal(t, "42", r.Header.Get("New-Api-User"))
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method + " " + r.URL.Path {
+		case "GET /api/token/7":
+			_, _ = w.Write([]byte(`{"success":true,"data":{"id":7,"name":"old","key":"redacted","status":2,"expired_time":1780000000,"remain_quota":9007199254740993,"unlimited_quota":false,"model_limits_enabled":true,"model_limits":"gpt-5.6","allow_ips":"192.0.2.1","group":"auto","cross_group_retry":true,"auto_groups":["default"],"allow_user_quota_query":false}}`))
+		case "PUT /api/token/":
+			var body map[string]json.RawMessage
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+			if r.URL.Query().Get("status_only") == "true" {
+				require.Len(t, body, 2)
+				expectedStatuses := map[string]string{"7": "2", "10": "1"}
+				id := string(body["id"])
+				require.Contains(t, expectedStatuses, id)
+				require.Equal(t, expectedStatuses[id], string(body["status"]))
+			} else {
+				require.Len(t, body, 10)
+				require.Equal(t, "7", string(body["id"]))
+				require.Equal(t, `"renamed"`, string(body["name"]))
+				require.Equal(t, "1780000000", string(body["expired_time"]))
+				require.Equal(t, "9007199254740993", string(body["remain_quota"]))
+				require.Equal(t, "false", string(body["unlimited_quota"]))
+				require.Equal(t, "true", string(body["model_limits_enabled"]))
+				require.Equal(t, `"gpt-5.6"`, string(body["model_limits"]))
+				require.Equal(t, `"192.0.2.1"`, string(body["allow_ips"]))
+				require.Equal(t, `"auto"`, string(body["group"]))
+				require.Equal(t, "true", string(body["cross_group_retry"]))
+			}
+			_, _ = w.Write([]byte(`{"success":true}`))
+		case "DELETE /api/token/7":
+			_, _ = w.Write([]byte(`{"success":true}`))
+		case "DELETE /api/token/8":
+			_, _ = w.Write([]byte(`{"success":false,"message":"record not found"}`))
+		case "DELETE /api/token/9":
+			_, _ = w.Write([]byte(`{"success":false,"message":"database unavailable"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	client, err := NewUpstreamClient(domain.UpstreamKindNewAPI, server.Client())
+	require.NoError(t, err)
+	access := &UpstreamAccess{BaseURL: server.URL, Kind: domain.UpstreamKindNewAPI, AccessToken: "access-token", UserID: "42"}
+	ctx := context.Background()
+
+	require.NoError(t, client.RenameKey(ctx, access, "7", "renamed"))
+	require.NoError(t, client.SetKeyEnabled(ctx, access, "7", false))
+	require.NoError(t, client.SetKeyEnabled(ctx, access, "10", true))
+	require.NoError(t, client.DeleteKey(ctx, access, "7"))
+	require.NoError(t, client.DeleteKey(ctx, access, "8"))
+	require.ErrorContains(t, client.DeleteKey(ctx, access, "9"), "database unavailable")
+	require.ErrorContains(t, client.DeleteKey(ctx, access, "7/other"), "invalid upstream key ID")
+}
+
+func TestSub2APIClientMaintainsKey(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "Bearer access-token", r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method + " " + r.URL.Path {
+		case "PUT /api/v1/keys/7":
+			var body map[string]string
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+			require.Len(t, body, 1)
+			if status, ok := body["status"]; ok {
+				require.Equal(t, "inactive", status)
+			} else {
+				require.Equal(t, "renamed", body["name"])
+			}
+			_, _ = w.Write([]byte(`{"code":0}`))
+		case "PUT /api/v1/keys/10":
+			var body map[string]string
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+			require.Equal(t, map[string]string{"status": "active"}, body)
+			_, _ = w.Write([]byte(`{"code":0}`))
+		case "DELETE /api/v1/keys/7":
+			_, _ = w.Write([]byte(`{"code":0}`))
+		case "DELETE /api/v1/keys/8":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"code":404,"reason":"API_KEY_NOT_FOUND","message":"api key not found"}`))
+		case "DELETE /api/v1/keys/9":
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"code":401}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	client, err := NewUpstreamClient(domain.UpstreamKindSub2API, server.Client())
+	require.NoError(t, err)
+	access := &UpstreamAccess{BaseURL: server.URL, Kind: domain.UpstreamKindSub2API, AccessToken: "access-token"}
+	ctx := context.Background()
+
+	require.NoError(t, client.RenameKey(ctx, access, "7", "renamed"))
+	require.NoError(t, client.SetKeyEnabled(ctx, access, "7", false))
+	require.NoError(t, client.SetKeyEnabled(ctx, access, "10", true))
+	require.NoError(t, client.DeleteKey(ctx, access, "7"))
+	require.NoError(t, client.DeleteKey(ctx, access, "8"))
+	require.True(t, isUpstreamAuthError(client.DeleteKey(ctx, access, "9")))
+}
+
 func TestLoginNewAPIReturnsAccessTokenAndUserID(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

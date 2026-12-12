@@ -21,6 +21,10 @@ func (s *upstreamSyncRepositoryStub) GetResource(_ context.Context, _ int64) (*U
 	return s.resource, nil
 }
 
+func (s *upstreamSyncRepositoryStub) WithResourceTransaction(ctx context.Context, _ int64, run func(context.Context, *UpstreamResource) error) error {
+	return run(ctx, s.resource)
+}
+
 func (s *upstreamSyncRepositoryStub) GetByID(_ context.Context, _ int64) (*Upstream, error) {
 	return s.upstream, nil
 }
@@ -67,7 +71,7 @@ func (s *upstreamSyncAdminStub) GetAccount(_ context.Context, id int64) (*Accoun
 func (s *upstreamSyncAdminStub) CreateAccount(_ context.Context, input *CreateAccountInput) (*Account, error) {
 	s.created = append(s.created, input)
 	id := int64(100 + len(s.created))
-	account := &Account{ID: id, Platform: input.Platform, Type: input.Type, Credentials: input.Credentials}
+	account := &Account{ID: id, Name: input.Name, Platform: input.Platform, Type: input.Type, Credentials: input.Credentials, Schedulable: true}
 	s.accounts[id] = account
 	return account, nil
 }
@@ -75,14 +79,19 @@ func (s *upstreamSyncAdminStub) CreateAccount(_ context.Context, input *CreateAc
 func (s *upstreamSyncAdminStub) UpdateAccount(_ context.Context, id int64, input *UpdateAccountInput) (*Account, error) {
 	s.updated = append(s.updated, input)
 	account := s.accounts[id]
-	account.Credentials = input.Credentials
+	if input.Name != "" {
+		account.Name = input.Name
+	}
+	if input.Credentials != nil {
+		account.Credentials = input.Credentials
+	}
 	return account, nil
 }
 
 func newUpstreamSyncTestService() (*adminUpstreamService, *upstreamSyncRepositoryStub, *upstreamSyncAdminStub) {
 	rate := 1.25
 	repo := &upstreamSyncRepositoryStub{
-		resource: &UpstreamResource{ID: 7, UpstreamID: 3, GroupName: "premium", Name: "primary-key", KeyEncrypted: "encrypted:remote-key", ModelsSnapshot: []string{"model-a"}},
+		resource: &UpstreamResource{ID: 7, UpstreamID: 3, GroupName: "premium", Name: "primary-key", KeyEncrypted: "encrypted:remote-key", ModelsSnapshot: []string{"model-a"}, Enabled: true},
 		upstream: &Upstream{ID: 3, Name: "relay", BaseURL: "https://relay.example.com", GroupSnapshot: domain.UpstreamGroupSnapshot{
 			Items: []domain.UpstreamGroupItem{{Name: "premium", Ratio: &rate}},
 		}},

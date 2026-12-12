@@ -138,6 +138,9 @@ func (r *accountRepository) Create(ctx context.Context, account *service.Account
 		return err
 	}
 	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountChanged, &account.ID, nil, buildSchedulerGroupPayload(account.GroupIDs)); err != nil {
+		if dbent.TxFromContext(ctx) != nil {
+			return err
+		}
 		logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue account create failed: account=%d err=%v", account.ID, err)
 	}
 	return nil
@@ -451,9 +454,6 @@ func (r *accountRepository) ListCRSAccountIDs(ctx context.Context) (map[string]i
 }
 
 func (r *accountRepository) Update(ctx context.Context, account *service.Account) error {
-	if scoped := r.accountTransactionScope(ctx); scoped != r {
-		return scoped.Update(ctx, account)
-	}
 	return r.updateAccount(ctx, account, service.AccountBillingSettingsUpdate{RateMultiplier: account.RateMultiplier, SetName: true, SetNotes: true})
 }
 
@@ -519,6 +519,10 @@ func (r *accountRepository) updateAccount(
 	// 否则网关在 outbox worker 延迟或异常时仍可能读到旧配置。
 	if contextTx == nil {
 		r.syncSchedulerAccountSnapshot(baseCtx, account.ID)
+	} else if r.schedulerCache != nil {
+		service.AfterAccountCommit(ctx, func(committed context.Context) {
+			r.syncSchedulerAccountSnapshotDetached(committed, account.ID)
+		})
 	}
 	return nil
 }
@@ -1002,7 +1006,17 @@ func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, cre
 
 func (r *accountRepository) Delete(ctx context.Context, id int64) error {
 	if scoped := r.accountTransactionScope(ctx); scoped != r {
-		return scoped.Delete(ctx, id)
+		if err := scoped.Delete(ctx, id); err != nil {
+			return err
+		}
+		if r.schedulerCache != nil {
+			service.AfterAccountCommit(ctx, func(committed context.Context) {
+				cacheCtx, cancel := context.WithTimeout(context.WithoutCancel(committed), 2*time.Second)
+				defer cancel()
+				r.deleteSchedulerAccountSnapshot(cacheCtx, id)
+			})
+		}
+		return nil
 	}
 	groupIDs, err := r.loadAccountGroupIDs(ctx, id)
 	if err != nil {
@@ -1040,6 +1054,9 @@ func (r *accountRepository) Delete(ctx context.Context, id int64) error {
 	}
 	r.deleteSchedulerAccountSnapshot(ctx, id)
 	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountChanged, &id, nil, buildSchedulerGroupPayload(groupIDs)); err != nil {
+		if dbent.TxFromContext(ctx) != nil {
+			return err
+		}
 		logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue account delete failed: account=%d err=%v", id, err)
 	}
 	return nil
@@ -1311,6 +1328,9 @@ func upstreamBillingRateSortExpression(extra string) string {
 }
 
 func (r *accountRepository) ListByGroup(ctx context.Context, groupID int64) ([]service.Account, error) {
+	if scoped := r.accountTransactionScope(ctx); scoped != r {
+		return scoped.ListByGroup(ctx, groupID)
+	}
 	accounts, err := r.queryAccountsByGroup(ctx, groupID, accountGroupQueryOptions{
 		status: service.StatusActive,
 	})
@@ -2089,6 +2109,9 @@ func (r *accountRepository) BindGroups(ctx context.Context, accountID int64, gro
 	}
 	payload := buildSchedulerGroupPayload(mergeGroupIDs(existingGroupIDs, groupIDs))
 	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountGroupsChanged, &accountID, nil, payload); err != nil {
+		if dbent.TxFromContext(ctx) != nil {
+			return err
+		}
 		logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue bind groups failed: account=%d err=%v", accountID, err)
 	}
 	return nil
@@ -2839,7 +2862,15 @@ func (r *accountRepository) UpdateSessionWindowEnd(ctx context.Context, id int64
 
 func (r *accountRepository) SetSchedulable(ctx context.Context, id int64, schedulable bool) error {
 	if scoped := r.accountTransactionScope(ctx); scoped != r {
-		return scoped.SetSchedulable(ctx, id, schedulable)
+		if err := scoped.SetSchedulable(ctx, id, schedulable); err != nil {
+			return err
+		}
+		if r.schedulerCache != nil {
+			service.AfterAccountCommit(ctx, func(committed context.Context) {
+				r.syncSchedulerAccountSnapshotDetached(committed, id)
+			})
+		}
+		return nil
 	}
 	_, err := r.client.Account.Update().
 		Where(dbaccount.IDEQ(id)).
@@ -2849,6 +2880,9 @@ func (r *accountRepository) SetSchedulable(ctx context.Context, id int64, schedu
 		return err
 	}
 	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
+		if dbent.TxFromContext(ctx) != nil {
+			return err
+		}
 		logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue schedulable change failed: account=%d err=%v", id, err)
 	}
 	if !schedulable {

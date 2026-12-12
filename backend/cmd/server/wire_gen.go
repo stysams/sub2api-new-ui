@@ -293,7 +293,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	auditLogService := service.ProvideAuditLogService(auditLogRepository, settingService)
 	auditLogHandler := admin.NewAuditLogHandler(auditLogService, totpService)
 	upstreamBillingProbeService := service.ProvideUpstreamBillingProbeService(accountRepository, accountTestService, settingService, leaderLockCache, db)
-	upstreamRepository := repository.NewUpstreamRepository(db)
+	upstreamRepository := repository.NewUpstreamRepository(client, db)
 	upstreamService := service.ProvideAdminUpstreamService(upstreamRepository, adminService, secretEncryptor, configConfig, settingRepository, emailService)
 	upstreamHandler := admin.NewUpstreamHandler(upstreamService)
 	openCodeGoUsageService := service.ProvideOpenCodeGoUsageService(accountRepository, httpUpstream, settingService, leaderLockCache, db)

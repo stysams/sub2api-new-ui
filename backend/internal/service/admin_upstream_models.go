@@ -68,6 +68,9 @@ type UpstreamRepository interface {
 	ListResources(context.Context, int64) ([]*UpstreamResource, error)
 	GetResource(context.Context, int64) (*UpstreamResource, error)
 	CreateResource(context.Context, *UpstreamResource) error
+	WithResourceTransaction(context.Context, int64, func(context.Context, *UpstreamResource) error) error
+	UpdateResource(context.Context, int64, *string, *bool) error
+	DeleteResource(context.Context, int64) error
 	SaveGroups(context.Context, int64, domain.UpstreamGroupSnapshot, time.Time) error
 	SaveBalance(context.Context, int64, domain.UpstreamBalanceSnapshot, time.Time, error) error
 	SaveModels(context.Context, int64, []string, time.Time) error
@@ -87,6 +90,8 @@ type UpstreamService interface {
 	FetchGroups(context.Context, int64, bool) ([]domain.UpstreamGroupItem, error)
 	ListResources(context.Context, int64) ([]*UpstreamResourceView, error)
 	CreateKey(context.Context, int64, string, string) (*UpstreamResourceView, error)
+	UpdateKey(context.Context, int64, UpdateUpstreamKeyInput) (*UpstreamResourceView, error)
+	DeleteKey(context.Context, int64) error
 	FetchModels(context.Context, int64, bool) ([]string, error)
 	ChatCompletion(context.Context, int64, map[string]any) (*http.Response, error)
 	SyncToAccount(context.Context, int64, []int64) (*UpstreamSyncResult, error)
@@ -130,6 +135,11 @@ type UpstreamListView struct {
 type UpstreamResourceView struct {
 	UpstreamResource
 	KeyMasked string `json:"key_masked"`
+}
+
+type UpdateUpstreamKeyInput struct {
+	Name    *string `json:"name"`
+	Enabled *bool   `json:"enabled"`
 }
 
 type CreateUpstreamInput struct {
